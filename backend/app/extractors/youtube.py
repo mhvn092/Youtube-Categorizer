@@ -1,7 +1,9 @@
+import io
 import os
 import re
 import time
 import hashlib
+import threading
 import requests
 import http.cookiejar
 import xml.etree.ElementTree as ET
@@ -32,6 +34,271 @@ def _get_ytt_instance() -> YouTubeTranscriptApi:
         return YouTubeTranscriptApi(http_client=session)
     return YouTubeTranscriptApi()
 
+def _read_sanitized_cookie_text(cookie_path: Optional[str] = None) -> str:
+    """
+    Read a Netscape cookies.txt file safely as UTF-8, dropping malformed lines
+    that do not have 7 tab-separated columns so one bad row never breaks loading.
+    """
+    path = cookie_path or _get_cookie_path()
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.read().splitlines()
+    except Exception as e:
+        print(f"[Cookies] Failed to read '{path}': {e}", flush=True)
+        return ""
+
+    valid_lines = []
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            valid_lines.append(line)
+            continue
+        if len(line.split("\t")) == 7:
+            valid_lines.append(line)
+
+    if not any(l.strip() and not l.strip().startswith("#") for l in valid_lines):
+        return ""
+    if not any(l.lstrip().startswith("# Netscape HTTP Cookie File") for l in valid_lines[:3]):
+        valid_lines.insert(0, "# Netscape HTTP Cookie File")
+    return "\n".join(valid_lines) + "\n"
+
+
+def _load_cookie_jar(cookie_path: Optional[str] = None) -> Optional[http.cookiejar.MozillaCookieJar]:
+    """Load cookies.txt into a MozillaCookieJar using UTF-8 without Windows cp1252 failures."""
+    path = cookie_path or _get_cookie_path()
+    if not path:
+        return None
+    cookie_text = _read_sanitized_cookie_text(path)
+    if not cookie_text:
+        return None
+
+    def _parse_text(text: str) -> http.cookiejar.MozillaCookieJar:
+        jar = http.cookiejar.MozillaCookieJar()
+        jar._really_load(io.StringIO(text), path, ignore_discard=True, ignore_expires=True)
+        return jar
+
+    try:
+        return _parse_text(cookie_text)
+    except Exception as first_err:
+        # Fallback: isolate YouTube/Google cookies so an unrelated domain entry never breaks auth
+        yt_lines = [
+            l for l in cookie_text.splitlines()
+            if not l.strip() or l.strip().startswith("#") or "youtube.com" in l or "google.com" in l
+        ]
+        try:
+            return _parse_text("\n".join(yt_lines) + "\n")
+        except Exception:
+            print(f"[SAPISIDHASH] Failed to load cookies: {first_err}", flush=True)
+            return None
+
+
+_COOKIE_LOCK = threading.Lock()
+_SHARED_COOKIE_JAR: Optional[http.cookiejar.MozillaCookieJar] = None
+_SHARED_COOKIE_PATH: Optional[str] = None
+_SHARED_COOKIE_MTIME: float = 0.0
+_LAST_COOKIE_AUTH_ERROR: str = ""
+_IMPORTANT_YT_AUTH_COOKIES = (
+    "SAPISID", "__Secure-3PAPISID", "SID", "__Secure-1PSID",
+    "__Secure-3PSID", "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+)
+
+
+def _filter_youtube_cookie_lines(raw_text: str) -> str:
+    """Keep valid Netscape cookie lines for YouTube/Google domains in UTF-8."""
+    valid_lines = ["# Netscape HTTP Cookie File"]
+    for line in (raw_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 7:
+            continue
+        domain = cols[0].lower()
+        if any(host in domain for host in ("youtube.com", "google.com", "youtu.be")):
+            valid_lines.append(line)
+    if len(valid_lines) == 1:
+        return ""
+    return "\n".join(valid_lines) + "\n"
+
+
+def _copy_cookie_jar(src: http.cookiejar.CookieJar) -> http.cookiejar.MozillaCookieJar:
+    dst = http.cookiejar.MozillaCookieJar()
+    for c in src:
+        dst.set_cookie(c)
+    return dst
+
+
+def _merge_cookie_jar(dst: http.cookiejar.CookieJar, src: http.cookiejar.CookieJar) -> None:
+    for c in src:
+        dst.set_cookie(c)
+
+
+def _get_shared_cookie_jar(force_reload: bool = False) -> Optional[http.cookiejar.MozillaCookieJar]:
+    """
+    Return a thread-safe cached MozillaCookieJar reloaded only when cookies.txt changes,
+    preserving in-memory Set-Cookie rotations from YouTube across requests.
+    """
+    global _SHARED_COOKIE_JAR, _SHARED_COOKIE_PATH, _SHARED_COOKIE_MTIME
+    path = _get_cookie_path()
+    mtime = os.path.getmtime(path) if path and os.path.exists(path) else 0.0
+
+    with _COOKIE_LOCK:
+        if (
+            not force_reload
+            and _SHARED_COOKIE_JAR is not None
+            and path == _SHARED_COOKIE_PATH
+            and mtime == _SHARED_COOKIE_MTIME
+        ):
+            return _copy_cookie_jar(_SHARED_COOKIE_JAR)
+
+        jar = _load_cookie_jar(path) if path else None
+        if jar is None and settings.YOUTUBE_COOKIES_BROWSER:
+            try:
+                import yt_dlp.cookies
+                browser_jar = yt_dlp.cookies.extract_cookies_from_browser(settings.YOUTUBE_COOKIES_BROWSER)
+                jar = _copy_cookie_jar(browser_jar)
+                print(f"[Cookies] Loaded cookies from browser '{settings.YOUTUBE_COOKIES_BROWSER}'.", flush=True)
+            except Exception as e:
+                print(f"[Cookies] Browser extraction failed ({settings.YOUTUBE_COOKIES_BROWSER}): {e}", flush=True)
+
+        _SHARED_COOKIE_JAR = jar
+        _SHARED_COOKIE_PATH = path
+        _SHARED_COOKIE_MTIME = mtime
+        return _copy_cookie_jar(jar) if jar is not None else None
+
+
+def _sync_session_cookies(session: requests.Session) -> None:
+    """Persist rotated YouTube Set-Cookie updates into the shared in-memory jar."""
+    global _SHARED_COOKIE_JAR
+    with _COOKIE_LOCK:
+        if _SHARED_COOKIE_JAR is None:
+            _SHARED_COOKIE_JAR = http.cookiejar.MozillaCookieJar()
+        _merge_cookie_jar(_SHARED_COOKIE_JAR, session.cookies)
+
+
+def get_cookies_health() -> Dict[str, Any]:
+    """Inspect cookies.txt (or browser fallback) health, expiry, and recent auth state."""
+    path = _get_cookie_path()
+    jar = _get_shared_cookie_jar()
+    now = time.time()
+
+    if jar is None:
+        return {
+            "status": "missing",
+            "configured": False,
+            "path": path or str(BASE_DIR / "cookies.txt"),
+            "youtube_cookie_count": 0,
+            "has_sapisid": False,
+            "expired_important_cookies": [],
+            "nearest_expiry_ts": 0,
+            "auth_error": _LAST_COOKIE_AUTH_ERROR,
+        }
+
+    yt_cookies = [c for c in jar if "youtube.com" in (c.domain or "").lower() or "google.com" in (c.domain or "").lower()]
+    cookies_map = {c.name: c for c in yt_cookies}
+    has_sapisid = bool(cookies_map.get("SAPISID") or cookies_map.get("__Secure-3PAPISID"))
+
+    expired_important = []
+    future_expiries = []
+    for name in _IMPORTANT_YT_AUTH_COOKIES:
+        c = cookies_map.get(name)
+        if c and c.expires:
+            if c.expires < now:
+                expired_important.append(name)
+            else:
+                future_expiries.append(float(c.expires))
+
+    if not has_sapisid:
+        status = "invalid"
+    elif _LAST_COOKIE_AUTH_ERROR or expired_important:
+        status = "expired"
+    else:
+        status = "valid"
+
+    return {
+        "status": status,
+        "configured": has_sapisid,
+        "path": path or str(BASE_DIR / "cookies.txt"),
+        "youtube_cookie_count": len(yt_cookies),
+        "has_sapisid": has_sapisid,
+        "expired_important_cookies": expired_important,
+        "nearest_expiry_ts": min(future_expiries) if future_expiries else 0,
+        "auth_error": _LAST_COOKIE_AUTH_ERROR,
+    }
+
+
+def save_cookies_text(raw_text: str) -> Dict[str, Any]:
+    """Validate, sanitize to YouTube/Google UTF-8 Netscape cookies, save to cookies.txt, and reload."""
+    global _LAST_COOKIE_AUTH_ERROR
+    filtered = _filter_youtube_cookie_lines(raw_text)
+    if not filtered:
+        raise ValueError("No valid YouTube or Google Netscape cookie lines found.")
+
+    jar = http.cookiejar.MozillaCookieJar()
+    jar._really_load(io.StringIO(filtered), "cookies.txt", ignore_discard=True, ignore_expires=True)
+    cookies_dict = {c.name: c.value for c in jar}
+    if not (cookies_dict.get("SAPISID") or cookies_dict.get("__Secure-3PAPISID")):
+        raise ValueError("Missing SAPISID / __Secure-3PAPISID cookie. Make sure you are signed into YouTube before exporting cookies.txt.")
+
+    target_path = _get_cookie_path() or str(BASE_DIR / "cookies.txt")
+    tmp_path = f"{target_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(filtered)
+    os.replace(tmp_path, target_path)
+
+    with _COOKIE_LOCK:
+        _LAST_COOKIE_AUTH_ERROR = ""
+    _get_shared_cookie_jar(force_reload=True)
+    return get_cookies_health()
+
+
+def test_cookies_live(video_id: str = "dQw4w9WgXcQ") -> Dict[str, Any]:
+    """Verify current cookies against InnerTube /player without downloading full tracks."""
+    global _LAST_COOKIE_AUTH_ERROR
+    auth_result = _get_authenticated_session()
+    if auth_result is None:
+        return {**get_cookies_health(), "live_ok": False, "detail": "No cookies.txt or SAPISID cookie found."}
+
+    session, cookies_dict = auth_result
+    headers = {
+        "Content-Type": "application/json",
+        "Referer": f"https://www.youtube.com/watch?v={video_id}",
+        "X-Youtube-Client-Name": "1",
+        "X-Youtube-Client-Version": "2.20240801.00.00",
+        "X-Goog-Visitor-Id": cookies_dict.get("VISITOR_INFO1_LIVE", ""),
+    }
+    payload = {
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20240801.00.00",
+                "hl": "en",
+                "gl": "US",
+                "visitorData": cookies_dict.get("VISITOR_INFO1_LIVE", ""),
+            }
+        },
+        "videoId": video_id,
+    }
+    try:
+        res = session.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", json=payload, headers=headers, timeout=15)
+        _sync_session_cookies(session)
+        if res.status_code != 200:
+            _LAST_COOKIE_AUTH_ERROR = f"HTTP {res.status_code}"
+            return {**get_cookies_health(), "live_ok": False, "detail": f"InnerTube returned HTTP {res.status_code}"}
+        data = res.json()
+        playability = data.get("playabilityStatus", {}).get("status")
+        if playability == "LOGIN_REQUIRED":
+            _LAST_COOKIE_AUTH_ERROR = "LOGIN_REQUIRED"
+            return {**get_cookies_health(), "live_ok": False, "detail": "YouTube returned LOGIN_REQUIRED — cookies have expired."}
+        _LAST_COOKIE_AUTH_ERROR = ""
+        tracks = data.get("captions", {}).get("playerCaptionsTracklistRenderer", {}).get("captionTracks", [])
+        return {**get_cookies_health(), "live_ok": playability == "OK", "detail": f"Authenticated OK (playability={playability}, {len(tracks)} caption tracks)."}
+    except Exception as e:
+        return {**get_cookies_health(), "live_ok": False, "detail": str(e)}
+
+
 def _get_configured_session() -> requests.Session:
     session = requests.Session()
     proxy_url = settings.TRANSCRIPT_PROXY_URL or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY")
@@ -43,14 +310,9 @@ def _get_configured_session() -> requests.Session:
         "Accept-Language": "en-US,en;q=0.9"
     })
     
-    cookie_path = _get_cookie_path()
-    if cookie_path:
-        try:
-            cj = http.cookiejar.MozillaCookieJar(cookie_path)
-            cj.load(ignore_discard=True, ignore_expires=True)
-            session.cookies = cj
-        except Exception:
-            pass
+    cj = _get_shared_cookie_jar()
+    if cj is not None:
+        session.cookies = cj
     return session
 
 def _generate_sapisidhash(sapisid: str, origin: str = "https://www.youtube.com") -> str:
@@ -65,18 +327,12 @@ def _get_authenticated_session() -> Optional[Tuple[requests.Session, Dict[str, s
     Build a requests.Session with cookies from cookies.txt and SAPISIDHASH auth headers.
     Returns (session, cookies_dict) or None if SAPISID cookie is not available.
     """
-    cookie_path = _get_cookie_path()
-    if not cookie_path:
-        return None
-    try:
-        cj = http.cookiejar.MozillaCookieJar(cookie_path)
-        cj.load(ignore_discard=True, ignore_expires=True)
-    except Exception as e:
-        print(f"[SAPISIDHASH] Failed to load cookies: {e}", flush=True)
+    cj = _get_shared_cookie_jar()
+    if cj is None:
         return None
 
     cookies_dict = {cookie.name: cookie.value for cookie in cj}
-    sapisid = cookies_dict.get("SAPISID")
+    sapisid = cookies_dict.get("SAPISID") or cookies_dict.get("__Secure-3PAPISID")
     if not sapisid:
         return None
 
@@ -110,36 +366,36 @@ def _get_ytdlp_opts(base_opts: Optional[dict] = None) -> dict:
         'quiet': True,
         'no_warnings': True,
         'ignore_no_formats_error': True,
+        'ignoreerrors': True,
         'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'mweb', 'web']}}
     }
     if base_opts:
         opts.update(base_opts)
         
-    cookie_path = _get_cookie_path()
-    if cookie_path:
-        opts['cookiefile'] = cookie_path
+    cookie_text = _read_sanitized_cookie_text()
+    if cookie_text:
+        # Pass an in-memory stream so yt-dlp reads cookies without racing/writing back to cookies.txt
+        opts['cookiefile'] = io.StringIO(cookie_text)
             
     return opts
 
 def extract_video_id(url_or_id: str) -> Optional[str]:
-    url_or_id = url_or_id.strip()
+    url_or_id = (url_or_id or "").strip()
     if len(url_or_id) == 11 and re.match(r'^[a-zA-Z0-9_-]{11}$', url_or_id):
         return url_or_id
-    
+
     patterns = [
-        r'(?:v=|\/vi\/|v%3D|embed\/|youtu\.be\/|\/v\/|shorts\/|\/e\/)([^#\&\?]*).*',
+        r'(?:[?&]v=|/vi/|v%3D|embed/|youtu\.be/|/v/|shorts/|live/|/e/)([a-zA-Z0-9_-]{11})(?:[?&#/]|$)',
     ]
     for pattern in patterns:
         match = re.search(pattern, url_or_id)
         if match:
-            vid = match.group(1)
-            if len(vid) == 11:
-                return vid
+            return match.group(1)
     return None
 
 def extract_playlist_id(url_or_id: str) -> Optional[str]:
-    url_or_id = url_or_id.strip()
-    if url_or_id.startswith(("PL", "FL", "LL", "RD", "UL", "UU", "WL")) and len(url_or_id) >= 2:
+    url_or_id = (url_or_id or "").strip()
+    if url_or_id.startswith(("PL", "FL", "LL", "RD", "UL", "UU", "WL", "OLAK")) and "://" not in url_or_id and len(url_or_id) >= 2:
         return url_or_id
     match = re.search(r'[&?]list=([a-zA-Z0-9_-]+)', url_or_id)
     if match:
@@ -147,7 +403,9 @@ def extract_playlist_id(url_or_id: str) -> Optional[str]:
     return None
 
 def resolve_channel_id(channel_handle_or_url: str, api_key: str = "") -> Optional[str]:
-    channel_handle_or_url = channel_handle_or_url.strip()
+    channel_handle_or_url = (channel_handle_or_url or "").strip()
+    if not channel_handle_or_url:
+        return None
     if channel_handle_or_url.startswith("UC") and len(channel_handle_or_url) == 24:
         return channel_handle_or_url
 
@@ -171,7 +429,8 @@ def resolve_channel_id(channel_handle_or_url: str, api_key: str = "") -> Optiona
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(channel_handle_or_url, download=False)
-            return info.get('channel_id') or info.get('id')
+            if info:
+                return info.get('channel_id') or info.get('id')
     except Exception:
         pass
 
@@ -352,9 +611,18 @@ def fetch_playlist_data_ytdlp(playlist_url_or_id: str) -> Dict[str, Any]:
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
+            if not info:
+                return {
+                    "id": playlist_id,
+                    "title": f"Playlist {playlist_id}",
+                    "description": "",
+                    "thumbnail": "",
+                    "item_count": 0,
+                    "videos": []
+                }
             playlist_title = info.get('title', f"Playlist {playlist_id}")
-            entries = info.get('entries', [])
-            
+            entries = info.get('entries') or []
+
             videos = []
             for idx, entry in enumerate(entries):
                 if not entry:
@@ -362,7 +630,7 @@ def fetch_playlist_data_ytdlp(playlist_url_or_id: str) -> Dict[str, Any]:
                 vid = entry.get('id')
                 if not vid:
                     continue
-                
+
                 title = entry.get('title')
                 channel = entry.get('uploader') or entry.get('channel') or "YouTube"
                 thumbnail = entry.get('thumbnail') or f"https://img.youtube.com/vi/{vid}/hqdefault.jpg"
@@ -381,7 +649,7 @@ def fetch_playlist_data_ytdlp(playlist_url_or_id: str) -> Dict[str, Any]:
                     "url": f"https://www.youtube.com/watch?v={vid}",
                     "title": title,
                     "channel": channel,
-                    "duration": entry.get('duration', 0),
+                    "duration": int(entry.get('duration') or 0),
                     "thumbnail": thumbnail,
                     "position": idx,
                     "playlist_item_id": entry.get('playlist_item_id') or f"item_{playlist_id}_{vid}"
@@ -418,6 +686,27 @@ def delete_youtube_playlist_item(playlist_item_id: str, access_token: str) -> bo
         print(f"Failed to delete playlist item via API: {e}")
         return False
 
+def _parse_iso8601_duration(iso_str: str) -> int:
+    """Converts ISO 8601 duration (e.g. PT1H12M30S) into total seconds."""
+    if not iso_str:
+        return 0
+    match = re.match(r'^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$', iso_str)
+    if not match:
+        return 0
+    days, hours, mins, secs = (int(x or 0) for x in match.groups())
+    return days * 86400 + hours * 3600 + mins * 60 + secs
+
+def _format_runtime(duration: int) -> str:
+    duration = int(duration or 0)
+    if duration <= 0:
+        return ""
+    hours = duration // 3600
+    mins = (duration % 3600) // 60
+    secs = duration % 60
+    if hours > 0:
+        return f"{hours}h {mins}m {secs}s"
+    return f"{mins}m {secs}s" if mins > 0 else f"{secs}s"
+
 def fetch_youtube_metadata_api_key(video_id: str, api_key: str) -> Optional[Dict[str, Any]]:
     try:
         url = f"https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id={video_id}&key={api_key}"
@@ -426,10 +715,14 @@ def fetch_youtube_metadata_api_key(video_id: str, api_key: str) -> Optional[Dict
             data = res.json()
             items = data.get("items", [])
             if items:
-                snippet = items[0]["snippet"]
+                snippet = items[0].get("snippet", {})
+                content_details = items[0].get("contentDetails", {})
+                duration = _parse_iso8601_duration(content_details.get("duration", ""))
                 return {
                     "title": snippet.get("title", ""),
                     "channel": snippet.get("channelTitle", ""),
+                    "duration": duration,
+                    "runtime_str": _format_runtime(duration),
                     "thumbnail": snippet.get("thumbnails", {}).get("high", {}).get("url", f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"),
                     "description": snippet.get("description", "")
                 }
@@ -464,18 +757,18 @@ def fetch_youtube_metadata_ytdlp(video_url: str) -> Dict[str, Any]:
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
-            duration = info.get('duration', 0)
-            mins = duration // 60
-            secs = duration % 60
-            runtime_str = f"{mins}m {secs}s" if mins > 0 else f"{secs}s"
-            
+            if not info:
+                raise ValueError("yt-dlp returned empty metadata")
+            duration = int(info.get('duration') or 0)
+            runtime_str = _format_runtime(duration) or "Unknown"
+
             return {
                 "title": info.get('title', 'Unknown Title'),
-                "channel": info.get('uploader', 'Unknown Channel'),
+                "channel": info.get('uploader') or info.get('channel') or 'Unknown Channel',
                 "duration": duration,
                 "runtime_str": runtime_str,
                 "thumbnail": info.get('thumbnail') or f"https://img.youtube.com/vi/{info.get('id')}/hqdefault.jpg",
-                "description": info.get('description', '')
+                "description": info.get('description') or ''
             }
     except Exception as e:
         print(f"yt-dlp metadata extraction failed: {e}")
@@ -608,23 +901,27 @@ def fetch_transcript_ytdlp_subtitles(video_id: str) -> Optional[str]:
 def _select_best_transcript_track(options: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not options:
         return {}
+
+    def _track_score(opt: Dict[str, Any]) -> Tuple[int, int]:
+        lang = str(opt.get("language") or "").lower()
+        is_en = 1 if (lang == "en" or lang.startswith("en-")) else 0
+        return (is_en, int(opt.get("word_count", 0) or 0))
+
     manual_options = [o for o in options if not o.get("is_generated")]
     auto_options = [o for o in options if o.get("is_generated")]
 
     # If both manual and auto exist:
     if manual_options and auto_options:
-        best_manual = max(manual_options, key=lambda x: x.get("word_count", 0))
-        best_auto = max(auto_options, key=lambda x: x.get("word_count", 0))
+        best_manual = max(manual_options, key=_track_score)
+        best_auto = max(auto_options, key=_track_score)
         # If manual is a rich transcript (at least 40% words of auto or >= 300 words), prefer manual
         if best_manual.get("word_count", 0) >= max(300, int(best_auto.get("word_count", 0) * 0.4)):
             return best_manual
-        else:
-            # Manual is likely just movie titles / chapters / stubs, so prefer auto for rich dialogue
-            return best_auto
-    elif manual_options:
-        return max(manual_options, key=lambda x: x.get("word_count", 0))
-    else:
-        return max(options, key=lambda x: x.get("word_count", 0))
+        # Manual is likely just movie titles / chapters / stubs, so prefer auto for rich dialogue
+        return best_auto
+    if manual_options:
+        return max(manual_options, key=_track_score)
+    return max(options, key=_track_score)
 
 def fetch_transcript_innertube_options(video_id: str) -> List[Dict[str, Any]]:
     """
@@ -666,19 +963,26 @@ def fetch_transcript_innertube_options(video_id: str) -> List[Dict[str, Any]]:
     seen_texts = set()
 
     try:
+        global _LAST_COOKIE_AUTH_ERROR
         res = session.post(
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
             json=payload, headers=player_headers, timeout=25
         )
+        _sync_session_cookies(session)
         if res.status_code != 200:
+            if res.status_code in (401, 403):
+                _LAST_COOKIE_AUTH_ERROR = f"HTTP {res.status_code}"
             print(f"[Tier 1: InnerTube SAPISIDHASH] /player HTTP {res.status_code} for {video_id}", flush=True)
             return []
 
         data = res.json()
         playability = data.get("playabilityStatus", {}).get("status")
         if playability != "OK":
+            if playability == "LOGIN_REQUIRED":
+                _LAST_COOKIE_AUTH_ERROR = "LOGIN_REQUIRED"
             print(f"[Tier 1: InnerTube SAPISIDHASH] Playability '{playability}' for {video_id} (not OK)", flush=True)
             return []
+        _LAST_COOKIE_AUTH_ERROR = ""
 
         tracks = (data.get("captions", {})
                   .get("playerCaptionsTracklistRenderer", {})
@@ -687,7 +991,20 @@ def fetch_transcript_innertube_options(video_id: str) -> List[Dict[str, Any]]:
             print(f"[Tier 1: InnerTube SAPISIDHASH] No caption tracks for {video_id}", flush=True)
             return []
 
-        print(f"[Tier 1: InnerTube SAPISIDHASH] Found {len(tracks)} caption track(s) for {video_id}. Downloading all available tracks...", flush=True)
+        # Avoid downloading dozens of redundant auto-dubbed tracks when manual or English tracks exist
+        if len(tracks) > 3:
+            def _is_priority_track(t: dict) -> bool:
+                is_gen = (t.get("kind") == "asr" or str(t.get("vssId", "")).startswith("a."))
+                lang = str(t.get("languageCode") or "").lower()
+                return (not is_gen) or lang == "en" or lang.startswith("en-")
+
+            prioritized = [t for t in tracks if _is_priority_track(t)]
+            if prioritized:
+                tracks = prioritized
+            else:
+                tracks = tracks[:3]
+
+        print(f"[Tier 1: InnerTube SAPISIDHASH] Found {len(tracks)} caption track(s) for {video_id}. Downloading selected tracks...", flush=True)
 
         sub_headers = {
             "Referer": f"https://www.youtube.com/watch?v={video_id}",
@@ -909,14 +1226,14 @@ def fetch_all_transcript_options(video_id: str) -> List[Dict[str, Any]]:
             ytt = _get_ytt_instance()
             if hasattr(ytt, 'list'):
                 transcript_list = ytt.list(video_id)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Tier 3: youtube-transcript-api] list() failed for {video_id}: {type(e).__name__}: {e}", flush=True)
 
         if transcript_list is None and hasattr(YouTubeTranscriptApi, 'list_transcripts'):
             try:
                 transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[Tier 3: youtube-transcript-api] list_transcripts() failed for {video_id}: {type(e).__name__}: {e}", flush=True)
 
         if transcript_list:
             for tr in transcript_list:
@@ -946,10 +1263,10 @@ def fetch_all_transcript_options(video_id: str) -> List[Dict[str, Any]]:
                             "word_count": len(full_text.split()),
                             "text": full_text
                         })
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                except Exception as e:
+                    print(f"[Tier 3: youtube-transcript-api] Track fetch failed for {video_id}: {type(e).__name__}: {e}", flush=True)
+    except Exception as e:
+        print(f"[Tier 3: youtube-transcript-api] Failed for {video_id}: {type(e).__name__}: {e}", flush=True)
 
     # 3. yt-dlp subtitles (only fallback if prior steps found no tracks)
     if not options:
@@ -960,8 +1277,11 @@ def fetch_all_transcript_options(video_id: str) -> List[Dict[str, Any]]:
                 'writesubtitles': True,
                 'writeautomaticsub': True,
             })
+            session = _get_configured_session()
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(video_url, download=False)
+                if not info:
+                    return options
                 all_captions = {}
                 if info.get('subtitles'):
                     for lang, tracks in info['subtitles'].items():
@@ -975,7 +1295,7 @@ def fetch_all_transcript_options(video_id: str) -> List[Dict[str, Any]]:
                           next((f for f in track_formats if f.get('ext') in ('vtt', 'srv1', 'srv2', 'srv3')), None)
                     if fmt and fmt.get('url'):
                         try:
-                            res = requests.get(fmt['url'], timeout=10)
+                            res = session.get(fmt['url'], timeout=10)
                             if res.status_code == 200:
                                 if fmt.get('ext') == 'json3':
                                     text = _parse_json3_subtitle(res.json())
@@ -991,8 +1311,8 @@ def fetch_all_transcript_options(video_id: str) -> List[Dict[str, Any]]:
                                         "word_count": len(text.split()),
                                         "text": text
                                     })
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            print(f"[Tier 4: yt-dlp subtitles] Track '{track_label}' download failed for {video_id}: {e}", flush=True)
         except Exception as e:
             print(f"[yt-dlp list_subtitles Info] {video_id}: {e}", flush=True)
 
@@ -1018,26 +1338,12 @@ def fetch_youtube_transcript_tiered(video_id: str) -> Tuple[Optional[str], str, 
         opt = [{"id": "youtube-data-api", "name": "YouTube Data API", "language": "English", "is_generated": False, "word_count": len(text.split()), "text": text}]
         return text, "youtube-data-api", True, opt
 
-    # Tier 3: Free DownSub / Web Subtitle Scraper
-    text = fetch_transcript_downsub_free_scraper(video_id)
+    # Tier 3: Configured third-party APIs (Supadata / custom endpoint) & fast-fail free scraper
+    text = fetch_transcript_third_party_api(video_id)
     if text:
-        print(f"[Transcript] Successfully retrieved via Tier 3 (Free DownSub / Web Scraper) for {video_id}", flush=True)
-        opt = [{"id": "downsub-free-scraper", "name": "Free Subtitle Scraper", "language": "English", "is_generated": False, "word_count": len(text.split()), "text": text}]
-        return text, "downsub-free-scraper", True, opt
-
-    # Tier 4: youtube-transcript-api
-    text = fetch_transcript_youtube_transcript_api(video_id)
-    if text:
-        print(f"[Transcript] Successfully retrieved via Tier 4 (youtube-transcript-api) for {video_id}", flush=True)
-        opt = [{"id": "youtube-transcript-api", "name": "youtube-transcript-api", "language": "English", "is_generated": False, "word_count": len(text.split()), "text": text}]
-        return text, "youtube-transcript-api", True, opt
-
-    # Tier 5: yt-dlp direct subtitle extraction
-    text = fetch_transcript_ytdlp_subtitles(video_id)
-    if text:
-        print(f"[Transcript] Successfully retrieved via Tier 5 (yt-dlp subtitles) for {video_id}", flush=True)
-        opt = [{"id": "yt-dlp-subtitles", "name": "yt-dlp subtitles", "language": "English", "is_generated": False, "word_count": len(text.split()), "text": text}]
-        return text, "yt-dlp-subtitles", True, opt
+        print(f"[Transcript] Successfully retrieved via Third-Party API for {video_id}", flush=True)
+        opt = [{"id": "third-party-api", "name": "Third-Party Transcript API", "language": "English", "is_generated": False, "word_count": len(text.split()), "text": text}]
+        return text, "third-party-api", True, opt
 
     return None, "none", False, []
 
@@ -1045,47 +1351,103 @@ def fetch_youtube_transcript(video_id: str) -> Tuple[Optional[str], bool, List[D
     text, tier_name, has_sub, options = fetch_youtube_transcript_tiered(video_id)
     return text, has_sub, options
 
+def _enrich_metadata(video_id: str, video_url: str) -> Dict[str, Any]:
+    metadata: Dict[str, Any] = {}
+
+    # 1. Check YouTube Data API Key if provided
+    if settings.YOUTUBE_API_KEY:
+        try:
+            api_meta = fetch_youtube_metadata_api_key(video_id, settings.YOUTUBE_API_KEY)
+            if api_meta:
+                metadata.update(api_meta)
+        except Exception:
+            pass
+
+    # 2. Check YouTube official oEmbed API (Never blocked, 100% reliable)
+    if not metadata.get("title") or metadata.get("title") == "YouTube Video":
+        try:
+            oembed_meta = fetch_youtube_metadata_oembed(video_id)
+            if oembed_meta:
+                for k, v in oembed_meta.items():
+                    if v and not metadata.get(k):
+                        metadata[k] = v
+        except Exception:
+            pass
+
+    # 3. Try yt-dlp to enrich duration/description/title if missing
+    if not metadata.get("title") or metadata.get("title") == "YouTube Video" or not metadata.get("duration"):
+        try:
+            ytdlp_meta = fetch_youtube_metadata_ytdlp(video_url)
+            if ytdlp_meta and ytdlp_meta.get("title") != "YouTube Video":
+                for k, v in ytdlp_meta.items():
+                    if v and (not metadata.get(k) or metadata.get(k) in ("YouTube Video", "Unknown")):
+                        metadata[k] = v
+        except Exception:
+            pass
+
+    return metadata
+
 def get_video_info_and_transcript(url_or_id: str) -> Dict[str, Any]:
     video_id = extract_video_id(url_or_id)
     if not video_id:
         raise ValueError("Invalid YouTube URL or Video ID")
-    
+
     video_url = f"https://www.youtube.com/watch?v={video_id}"
-    
-    metadata = {}
-    
-    # 1. Check YouTube Data API Key if provided
-    if settings.YOUTUBE_API_KEY:
-        api_meta = fetch_youtube_metadata_api_key(video_id, settings.YOUTUBE_API_KEY)
-        if api_meta:
-            metadata.update(api_meta)
-            
-    # 2. Check YouTube official oEmbed API (Never blocked, 100% reliable)
-    if not metadata.get("title") or metadata.get("title") == "YouTube Video":
-        oembed_meta = fetch_youtube_metadata_oembed(video_id)
-        if oembed_meta:
-            metadata.update(oembed_meta)
-            
-    # 3. Try yt-dlp to enrich duration/description if possible
-    if not metadata.get("title") or metadata.get("title") == "YouTube Video":
-        ytdlp_meta = fetch_youtube_metadata_ytdlp(video_url)
-        if ytdlp_meta and ytdlp_meta.get("title") != "YouTube Video":
-            metadata.update(ytdlp_meta)
-        
+    metadata = _enrich_metadata(video_id, video_url)
+
     transcript_text, has_native_sub, avail_options = fetch_youtube_transcript(video_id)
-    
-    mins = metadata.get("duration", 0) // 60
-    secs = metadata.get("duration", 0) % 60
-    runtime_str = metadata.get("runtime_str") or (f"{mins}m {secs}s" if mins > 0 else f"{secs}s")
+
+    duration = int(metadata.get("duration") or 0)
+    runtime_str = metadata.get("runtime_str") or _format_runtime(duration) or "0s"
 
     return {
         "id": video_id,
         "url": video_url,
-        "title": metadata.get("title", f"Video {video_id}"),
-        "channel": metadata.get("channel", "Unknown Channel"),
-        "duration": metadata.get("duration", 0),
+        "title": metadata.get("title") or f"Video {video_id}",
+        "channel": metadata.get("channel") or "Unknown Channel",
+        "duration": duration,
         "runtime_str": runtime_str,
-        "thumbnail": metadata.get("thumbnail", f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"),
+        "thumbnail": metadata.get("thumbnail") or f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
+        "description": metadata.get("description") or "",
+        "transcript": transcript_text or "",
+        "has_native_transcript": has_native_sub,
+        "available_transcripts": avail_options
+    }
+
+def get_video_metadata_only(url_or_id: str, fetch_transcripts: bool = True) -> Dict[str, Any]:
+    """
+    Rapidly extracts video metadata (title, channel, duration, thumbnail) and discovered caption tracks
+    without running slow Faster-Whisper audio transcription or LLM calls.
+    """
+    video_id = extract_video_id(url_or_id)
+    if not video_id:
+        raise ValueError("Invalid YouTube URL or Video ID")
+
+    video_url = f"https://www.youtube.com/watch?v={video_id}"
+    metadata = _enrich_metadata(video_id, video_url)
+
+    transcript_text = ""
+    has_native_sub = False
+    avail_options = []
+
+    if fetch_transcripts:
+        try:
+            transcript_text, has_native_sub, avail_options = fetch_youtube_transcript(video_id)
+        except Exception as e:
+            print(f"[Metadata Extractor] Caption fetch error for {video_id}: {e}", flush=True)
+
+    duration = int(metadata.get("duration") or 0)
+    runtime_str = metadata.get("runtime_str") or _format_runtime(duration) or "0s"
+
+    return {
+        "id": video_id,
+        "url": video_url,
+        "title": metadata.get("title") or f"Video {video_id}",
+        "channel": metadata.get("channel") or "Unknown Channel",
+        "duration": duration,
+        "runtime_str": runtime_str,
+        "thumbnail": metadata.get("thumbnail") or f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
+        "description": metadata.get("description") or "",
         "transcript": transcript_text or "",
         "has_native_transcript": has_native_sub,
         "available_transcripts": avail_options

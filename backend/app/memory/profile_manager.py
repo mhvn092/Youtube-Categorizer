@@ -19,10 +19,10 @@ async def process_user_feedback(video_id: str, action: str, reason: Optional[str
     current_profile = get_user_profile()
     
     # If user provided a reason (e.g. "I already know this basic React stuff"), ask LLM to synthesize new rules
-    if reason:
+    if reason and reason.strip():
         updated_profile = await update_profile_with_feedback(video_title, action, reason, current_profile)
         save_user_profile(updated_profile)
-        return updated_profile
+        return get_user_profile()
     else:
         # Simple rule update if no explicit text reason given
         if action == "skip":

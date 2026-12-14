@@ -1,6 +1,38 @@
 import feedparser
 import re
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import List, Dict, Any, Optional
+
+
+def _normalize_published_iso(entry: Any) -> str:
+    """Convert feed entry published/updated timestamps to sortable UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ)."""
+    get_field = (lambda k: entry.get(k)) if isinstance(entry, dict) else (lambda k: getattr(entry, k, None))
+    for attr in ("published_parsed", "updated_parsed"):
+        parsed = get_field(attr)
+        if parsed:
+            try:
+                dt = datetime(*parsed[:6], tzinfo=timezone.utc)
+                return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:
+                pass
+
+    raw = get_field("published") or get_field("updated") or ""
+    if raw:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            try:
+                dt = parsedate_to_datetime(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:
+                pass
+    return ""
 
 def get_channel_id_from_url(channel_url: str) -> Optional[str]:
     """Helper to extract or find YouTube channel ID"""
@@ -22,7 +54,8 @@ def fetch_channel_rss_feed(channel_id_or_url: str) -> List[Dict[str, Any]]:
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(channel_id_or_url, download=False)
-                channel_id = info.get('channel_id') or channel_id
+                if info:
+                    channel_id = info.get('channel_id') or channel_id
         except Exception:
             pass
 
@@ -32,12 +65,14 @@ def fetch_channel_rss_feed(channel_id_or_url: str) -> List[Dict[str, Any]]:
     videos = []
     for entry in feed.entries:
         video_id = entry.yt_videoid if hasattr(entry, 'yt_videoid') else entry.id.split(':')[-1]
+        published_iso = _normalize_published_iso(entry)
         videos.append({
             "id": video_id,
             "url": entry.link,
             "title": entry.title,
             "channel": entry.author if hasattr(entry, 'author') else "Unknown Channel",
             "published": entry.published if hasattr(entry, 'published') else "",
+            "published_at": published_iso,
             "thumbnail": f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"
         })
     return videos

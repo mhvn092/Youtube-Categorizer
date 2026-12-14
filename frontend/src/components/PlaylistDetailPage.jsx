@@ -1,21 +1,49 @@
-import React, { useState } from 'react';
-import { ArrowLeft, Trash2, CheckSquare, Square, AlertTriangle, FileText, ExternalLink, RefreshCw, Loader2, Sparkles, Brain, XCircle } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { ArrowLeft, Trash2, CheckSquare, Square, AlertTriangle, FileText, ExternalLink, RefreshCw, Loader2, Sparkles, Brain, XCircle, Info, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 
-export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectTakeaways, onOpenFeedback, onRetryVideo, onRetryAllPlaceholders, onBatchDelete, onProcessPlaylist, onTrainPlaylist }) {
+const PAGE_SIZE = 50;
+
+export default function PlaylistDetailPage({
+  playlist,
+  videos,
+  onBack,
+  onSelectTakeaways,
+  onOpenFeedback,
+  onRetryVideo,
+  onRetryAllPlaceholders,
+  onBatchDelete,
+  onBatchMetadata,
+  onBatchProcess,
+  onProcessPlaylist,
+  onTrainPlaylist
+}) {
   const [selectedIds, setSelectedIds] = useState([]);
   const [deleting, setDeleting] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [training, setTraining] = useState(false);
+  const [fetchingMetadata, setFetchingMetadata] = useState(false);
+  const [processingBatch, setProcessingBatch] = useState(false);
   const [retryingId, setRetryingId] = useState(null);
   const [retryingAll, setRetryingAll] = useState(false);
+  const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    setSelectedIds([]);
+    setPage(1);
+  }, [playlist?.id]);
 
   if (!playlist) return null;
 
-  const placeholderCount = videos.filter(v => 
-    v.title === 'YouTube Video' || 
+  const placeholderCount = videos.filter(v =>
+    v.title === 'YouTube Video' ||
+    v.title?.startsWith('Video ') ||
     (v.summary && v.summary.toLowerCase().includes('placeholder')) ||
     (v.summary && v.summary.toLowerCase().includes('no actual video content'))
   ).length;
+
+  const totalPages = Math.max(1, Math.ceil(videos.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedVideos = videos.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
   const toggleSelect = (id) => {
     if (selectedIds.includes(id)) {
@@ -27,7 +55,7 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
 
   const handleSelectAllSkips = () => {
     const skips = videos
-      .filter(v => v.priority === 'skip' || v.priority === 'low')
+      .filter(v => ['skip', 'low'].includes((v.priority || '').toLowerCase()))
       .map(v => v.id);
     setSelectedIds(skips);
   };
@@ -48,6 +76,20 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
     await onBatchDelete(playlist.id, selectedIds);
     setSelectedIds([]);
     setDeleting(false);
+  };
+
+  const handleGetMetadataSelected = async () => {
+    if (selectedIds.length === 0 || !onBatchMetadata) return;
+    setFetchingMetadata(true);
+    await onBatchMetadata(selectedIds);
+    setFetchingMetadata(false);
+  };
+
+  const handleProcessSelected = async () => {
+    if (selectedIds.length === 0 || !onBatchProcess) return;
+    setProcessingBatch(true);
+    await onBatchProcess(selectedIds);
+    setProcessingBatch(false);
   };
 
   const handleProcess = async () => {
@@ -88,7 +130,7 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
           <div>
             <h2 style={{ fontSize: '1.4rem', fontWeight: 700 }}>{playlist.title}</h2>
             <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-              Dedicated Playlist Page • {videos.length} videos total
+              Dedicated Playlist Page • {videos.length} videos total • {videos.filter(v => v.status === 'categorized' || (v.category && v.category !== 'Uncategorized')).length} categorized
             </span>
           </div>
         </div>
@@ -131,18 +173,40 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
           )}
 
           <button className="btn-secondary" onClick={handleProcess} disabled={processing}>
-            {processing ? <><Loader2 size={16} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Processing with Gemma 12B...</> : <><RefreshCw size={16} /> Process Playlist with AI</>}
+            {processing ? <><Loader2 size={16} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Processing Playlist...</> : <><RefreshCw size={16} /> Process Playlist with AI</>}
           </button>
         </div>
 
       </div>
 
+      {/* Playlist Flow Guidance Strip */}
+      <div style={{
+        padding: '10px 16px',
+        marginBottom: '14px',
+        borderRadius: 'var(--radius-sm)',
+        background: 'rgba(99, 102, 241, 0.08)',
+        border: '1px solid rgba(99, 102, 241, 0.22)',
+        fontSize: '0.78rem',
+        color: 'var(--text-muted)',
+        display: 'flex',
+        flexWrap: 'wrap',
+        gap: '14px',
+        lineHeight: 1.4
+      }}>
+        <span>
+          <strong style={{ color: '#c084fc' }}>Curated / Favorites?</strong> Click <em>Train AI on this Playlist</em> directly (no need to process all videos first; if titles say &ldquo;Video ...&rdquo;, select rows and run <em>Get Metadata</em> first).
+        </span>
+        <span>
+          <strong style={{ color: '#38bdf8' }}>Unsorted Backlog?</strong> Click <em>Process Playlist with AI</em> &rarr; inspect takeaways &rarr; <em>Select All Recommended Skips</em> &rarr; remove unwanted items.
+        </span>
+      </div>
+
       {/* Batch Action Toolbar */}
       <div className="glass-panel" style={{ padding: '14px 20px', marginBottom: '20px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
         
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
           <button className="btn-secondary" onClick={handleSelectAll} style={{ fontSize: '0.8rem' }}>
-            {selectedIds.length === videos.length ? <CheckSquare size={16} color="#818cf8" /> : <Square size={16} />}
+            {selectedIds.length === videos.length && videos.length > 0 ? <CheckSquare size={16} color="#818cf8" /> : <Square size={16} />}
             Select All ({selectedIds.length}/{videos.length})
           </button>
 
@@ -152,12 +216,63 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
         </div>
 
         {selectedIds.length > 0 && (
-          <div className="animate-fade-in" style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <span style={{ fontSize: '0.85rem', color: '#fb7185', fontWeight: 600 }}>
-              {selectedIds.length} video(s) selected
+          <div className="animate-fade-in" style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '0.85rem', color: '#818cf8', fontWeight: 600 }}>
+              {selectedIds.length} video(s) selected:
             </span>
-            <button className="btn-primary" onClick={handleDeleteSelected} disabled={deleting} style={{ background: 'linear-gradient(135deg, #f43f5e 0%, #e11d48 100%)' }}>
-              {deleting ? <><Loader2 size={16} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Removing...</> : <><Trash2 size={16} /> Delete Selected from Playlist</>}
+
+            {/* Get Metadata Button */}
+            <button
+              className="btn-secondary"
+              onClick={handleGetMetadataSelected}
+              disabled={fetchingMetadata}
+              style={{
+                fontSize: '0.82rem',
+                padding: '7px 12px',
+                color: '#38bdf8',
+                borderColor: 'rgba(56, 189, 248, 0.4)',
+                background: 'rgba(56, 189, 248, 0.12)',
+                fontWeight: 600
+              }}
+              title="Rapidly fetch and enrich titles, channels, durations, and caption tracks for selected videos"
+            >
+              {fetchingMetadata ? (
+                <><Loader2 size={14} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Fetching Metadata...</>
+              ) : (
+                <><Info size={14} /> Get Metadata ({selectedIds.length})</>
+              )}
+            </button>
+
+            {/* Process with AI Button */}
+            <button
+              className="btn-secondary"
+              onClick={handleProcessSelected}
+              disabled={processingBatch}
+              style={{
+                fontSize: '0.82rem',
+                padding: '7px 12px',
+                color: '#c084fc',
+                borderColor: 'rgba(192, 132, 252, 0.4)',
+                background: 'rgba(192, 132, 252, 0.12)',
+                fontWeight: 600
+              }}
+              title="Run AI triage (category, summary, priority, takeaways) on selected videos in parallel"
+            >
+              {processingBatch ? (
+                <><Loader2 size={14} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Processing...</>
+              ) : (
+                <><Sparkles size={14} /> Process with AI ({selectedIds.length})</>
+              )}
+            </button>
+
+            {/* Delete Selected Button */}
+            <button
+              className="btn-primary"
+              onClick={handleDeleteSelected}
+              disabled={deleting}
+              style={{ background: 'linear-gradient(135deg, #f43f5e 0%, #e11d48 100%)', fontSize: '0.82rem', padding: '7px 12px' }}
+            >
+              {deleting ? <><Loader2 size={16} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Removing...</> : <><Trash2 size={14} /> Delete from Playlist</>}
             </button>
           </div>
         )}
@@ -185,17 +300,18 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
               </tr>
             </thead>
             <tbody>
-              {videos.map((v) => {
+              {pagedVideos.map((v) => {
                 const isSelected = selectedIds.includes(v.id);
-                const priorityClass = `priority-${v.priority?.toLowerCase() || 'mid'}`;
+                const priorityClass = `priority-${(v.priority || 'mid').toLowerCase().replace(/\s+/g, '_')}`;
                 const isRetrying = retryingId === v.id;
+                const isFailed = v.status === 'failed' || (v.error_message && v.status !== 'categorized');
 
                 return (
                   <tr
                     key={v.id}
                     style={{
                       borderBottom: '1px solid var(--border-color)',
-                      background: isSelected ? 'rgba(99, 102, 241, 0.08)' : 'transparent',
+                      background: isSelected ? 'rgba(99, 102, 241, 0.08)' : isFailed ? 'rgba(244, 63, 94, 0.04)' : 'transparent',
                       transition: 'background 0.2s ease'
                     }}
                   >
@@ -210,31 +326,49 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
                     </td>
 
                     {/* Video Info */}
-                    <td style={{ padding: '16px 16px', maxWidth: '280px' }}>
+                    <td style={{ padding: '16px 16px', maxWidth: '300px' }}>
                       <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
                         <img src={v.thumbnail} alt={v.title} style={{ width: '74px', height: '42px', objectFit: 'cover', borderRadius: '6px' }} />
                         <div>
                           <a href={v.url} target="_blank" rel="noreferrer" style={{ color: '#fff', fontWeight: 600, textDecoration: 'none', display: 'flex', alignItems: 'center', gap: '4px' }}>
                             {v.title} <ExternalLink size={12} color="var(--text-muted)" />
                           </a>
-                          <span style={{ fontSize: '0.78rem', color: '#818cf8' }}>{v.channel}</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '2px' }}>
+                            <span style={{ fontSize: '0.78rem', color: '#818cf8' }}>{v.channel}</span>
+                            {v.runtime_str && (
+                              <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', background: 'rgba(255,255,255,0.06)', padding: '1px 5px', borderRadius: '3px' }}>
+                                {v.runtime_str}
+                              </span>
+                            )}
+                          </div>
+                          {isFailed && v.error_message && (
+                            <div style={{ fontSize: '0.72rem', color: '#fb7185', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <AlertCircle size={12} /> {v.error_message.slice(0, 70)}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>
 
                     {/* Category */}
                     <td style={{ padding: '16px 16px', whiteSpace: 'nowrap' }}>
-                      <span className="badge-category">{v.category}</span>
+                      {isFailed ? (
+                        <span style={{ background: 'rgba(244, 63, 94, 0.15)', color: '#fb7185', border: '1px solid rgba(244, 63, 94, 0.3)', padding: '3px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }} title={v.error_message || 'Video processing failed'}>
+                          <AlertCircle size={12} /> Failed
+                        </span>
+                      ) : (
+                        <span className="badge-category">{v.category || 'Uncategorized'}</span>
+                      )}
                     </td>
 
                     {/* Priority */}
                     <td style={{ padding: '16px 16px', whiteSpace: 'nowrap' }}>
-                      <span className={`badge-priority ${priorityClass}`}>{v.priority}</span>
+                      <span className={`badge-priority ${priorityClass}`}>{v.priority || 'mid'}</span>
                     </td>
 
                     {/* Summary */}
                     <td style={{ padding: '16px 16px', maxWidth: '300px' }}>
-                      <p style={{ color: 'var(--text-main)', fontSize: '0.85rem' }}>{v.summary}</p>
+                      <p style={{ color: 'var(--text-main)', fontSize: '0.85rem' }}>{v.summary || (isFailed ? 'Processing encountered an issue. Click retry or Get Metadata.' : 'Pending analysis')}</p>
                     </td>
 
                     {/* Why Skip */}
@@ -302,6 +436,23 @@ export default function PlaylistDetailPage({ playlist, videos, onBack, onSelectT
               })}
             </tbody>
           </table>
+
+          {totalPages > 1 && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 20px', borderTop: '1px solid var(--border-color)', background: 'rgba(0,0,0,0.2)', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+              <span>
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, videos.length)} of {videos.length} videos
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button className="btn-secondary" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={safePage <= 1} style={{ padding: '5px 10px', fontSize: '0.78rem' }}>
+                  <ChevronLeft size={14} /> Prev
+                </button>
+                <span>Page {safePage} / {totalPages}</span>
+                <button className="btn-secondary" onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={safePage >= totalPages} style={{ padding: '5px 10px', fontSize: '0.78rem' }}>
+                  Next <ChevronRight size={14} />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

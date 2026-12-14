@@ -39,12 +39,12 @@ export default function PlaylistsView({ playlists, onFetchPlaylist, onSelectPlay
           <div>
             <h2 style={{ fontSize: '1.25rem', fontWeight: 700 }}>YouTube Playlists Management Hub</h2>
             <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-              Import your YouTube playlists to process videos with Ollama (Gemma 12B), learn your personal tastes, and clean up playlists.
+              Import your YouTube playlists, train the AI on your favorite collections, and triage backlog videos.
             </p>
           </div>
         </div>
 
-        <form onSubmit={handleFetch} style={{ display: 'flex', gap: '12px' }}>
+        <form onSubmit={handleFetch} style={{ display: 'flex', gap: '12px', marginBottom: '16px' }}>
           <input
             type="text"
             placeholder="Paste YouTube Playlist URL or ID (e.g. https://www.youtube.com/playlist?list=PL...)"
@@ -56,6 +56,30 @@ export default function PlaylistsView({ playlists, onFetchPlaylist, onSelectPlay
             {loading ? <><Loader2 size={16} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Fetching Playlist...</> : <><Plus size={16} /> Add Playlist</>}
           </button>
         </form>
+
+        {/* Clear Recommended Workflow Strip */}
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+          gap: '10px',
+          padding: '12px 14px',
+          borderRadius: 'var(--radius-sm)',
+          background: 'rgba(99, 102, 241, 0.08)',
+          border: '1px solid rgba(99, 102, 241, 0.22)',
+          fontSize: '0.78rem',
+          color: 'var(--text-muted)',
+          lineHeight: 1.45
+        }}>
+          <div>
+            <strong style={{ color: '#c084fc' }}>1. Train AI First (Favorites):</strong> Click <em>Train AI Profile</em> on a curated playlist (like &ldquo;Good stuff&rdquo;). No need to Process it first — it learns directly from titles, channels &amp; any summaries.
+          </div>
+          <div>
+            <strong style={{ color: '#818cf8' }}>2. Process Backlog Next:</strong> Click <em>Process</em> on Watch Later / unsorted playlists so the AI scores &amp; summarizes them using your trained taste profile.
+          </div>
+          <div>
+            <strong style={{ color: '#34d399' }}>3. Review &amp; Clean Up:</strong> Click <em>Open Page</em> to read takeaways, select recommended skips, and delete unwanted videos.
+          </div>
+        </div>
       </div>
 
       {/* Playlists Grid */}
@@ -125,12 +149,12 @@ export default function PlaylistsView({ playlists, onFetchPlaylist, onSelectPlay
                       gap: '6px',
                       transition: 'all 0.2s ease'
                     }}
-                    title="Let AI analyze videos in this playlist to understand what genres, art, depth and topics you love"
+                    title="Run this FIRST on a curated/favorites playlist to teach the AI your tastes from titles, channels & summaries (no need to Process first)"
                   >
                     {isTraining ? (
                       <><Loader2 size={14} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Training AI Memory on Taste Profile...</>
                     ) : (
-                      <><Brain size={14} /> 🧠 Train AI Profile on This Playlist</>
+                      <><Brain size={14} /> Train AI Taste on This Playlist</>
                     )}
                   </button>
 
@@ -143,11 +167,12 @@ export default function PlaylistsView({ playlists, onFetchPlaylist, onSelectPlay
                     onClick={() => handleProcess(pl.id)}
                     disabled={isProcessing}
                     style={{ flex: 1, justifyContent: 'center', fontSize: '0.825rem' }}
+                    title="Categorize and summarize uncategorized videos in this playlist using your current AI Memory Profile"
                   >
                     {isProcessing ? (
-                      <><Loader2 size={14} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Gemma 12B...</>
+                      <><Loader2 size={14} className="spin" style={{ animation: 'spin 1s linear infinite' }} /> Processing...</>
                     ) : (
-                      <><RefreshCw size={14} /> Process</>
+                      <><RefreshCw size={14} /> Process Videos</>
                     )}
                   </button>
 

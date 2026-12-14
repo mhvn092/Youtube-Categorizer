@@ -1,20 +1,28 @@
-import React, { useState } from 'react';
-import { Play, Eye, XCircle, FileText, ExternalLink, Clock, AlertTriangle, Sparkles, Filter, RefreshCw, Brain, Loader2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { XCircle, FileText, ExternalLink, Clock, AlertTriangle, Sparkles, Filter, RefreshCw, Brain, Loader2, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 
-export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback, onRetryVideo, onRetryAllPlaceholders, onRefresh }) {
+const PAGE_SIZE = 50;
+
+export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback, onRetryVideo, onRetryAllPlaceholders }) {
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [priorityFilter, setPriorityFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [retryingId, setRetryingId] = useState(null);
   const [retryingAll, setRetryingAll] = useState(false);
+  const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    setPage(1);
+  }, [categoryFilter, priorityFilter, statusFilter, searchTerm]);
 
   // Extract unique categories
   const categories = ['all', ...new Set(videos.map(v => v.category).filter(Boolean))];
 
   // Placeholder videos check
-  const placeholderCount = videos.filter(v => 
-    v.title === 'YouTube Video' || 
+  const placeholderCount = videos.filter(v =>
+    v.title === 'YouTube Video' ||
+    v.title?.startsWith('Video ') ||
     (v.summary && v.summary.toLowerCase().includes('placeholder')) ||
     (v.summary && v.summary.toLowerCase().includes('no actual video content'))
   ).length;
@@ -33,7 +41,8 @@ export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback,
 
   const filteredVideos = videos.filter(v => {
     if (categoryFilter !== 'all' && v.category !== categoryFilter) return false;
-    if (priorityFilter !== 'all' && v.priority !== priorityFilter) return false;
+    const normPriority = (v.priority || 'mid').toLowerCase().replace(/\s+/g, '_');
+    if (priorityFilter !== 'all' && normPriority !== priorityFilter) return false;
     if (statusFilter !== 'all' && v.status !== statusFilter) return false;
     if (searchTerm.trim()) {
       const q = searchTerm.toLowerCase();
@@ -44,6 +53,10 @@ export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback,
     }
     return true;
   });
+
+  const totalPages = Math.max(1, Math.ceil(filteredVideos.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedVideos = filteredVideos.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
   return (
     <div style={{ width: '100%' }}>
@@ -116,6 +129,8 @@ export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback,
           >
             <option value="all">All Statuses</option>
             <option value="pending">Pending</option>
+            <option value="categorized">Categorized</option>
+            <option value="failed">Failed</option>
             <option value="watched">Watched</option>
             <option value="skipped">Skipped</option>
           </select>
@@ -146,10 +161,11 @@ export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback,
               </tr>
             </thead>
             <tbody>
-              {filteredVideos.map((v) => {
-                const priorityClass = `priority-${v.priority?.toLowerCase() || 'mid'}`;
+              {pagedVideos.map((v) => {
+                const priorityClass = `priority-${(v.priority || 'mid').toLowerCase().replace(/\s+/g, '_')}`;
                 const isSkipped = v.status === 'skipped';
                 const isWatched = v.status === 'watched';
+                const isFailed = v.status === 'failed' || (v.error_message && v.status !== 'categorized');
                 const isRetrying = retryingId === v.id;
 
                 return (
@@ -182,13 +198,24 @@ export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback,
                           <span style={{ fontSize: '0.78rem', color: '#818cf8', display: 'block', marginTop: '2px' }}>
                             {v.channel}
                           </span>
+                          {isFailed && v.error_message && (
+                            <div style={{ fontSize: '0.72rem', color: '#fb7185', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <AlertCircle size={12} /> {v.error_message.slice(0, 70)}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>
 
                     {/* Category */}
                     <td style={{ padding: '16px 16px', whiteSpace: 'nowrap' }}>
-                      <span className="badge-category">{v.category}</span>
+                      {isFailed ? (
+                        <span style={{ background: 'rgba(244, 63, 94, 0.15)', color: '#fb7185', border: '1px solid rgba(244, 63, 94, 0.3)', padding: '3px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }} title={v.error_message || 'Video processing failed'}>
+                          <AlertCircle size={12} /> Failed
+                        </span>
+                      ) : (
+                        <span className="badge-category">{v.category}</span>
+                      )}
                     </td>
 
                     {/* Priority */}
@@ -287,6 +314,23 @@ export default function TriageTable({ videos, onSelectTakeaways, onOpenFeedback,
               })}
             </tbody>
           </table>
+
+          {totalPages > 1 && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 20px', borderTop: '1px solid var(--border-color)', background: 'rgba(0,0,0,0.2)', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+              <span>
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filteredVideos.length)} of {filteredVideos.length} videos
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button className="btn-secondary" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={safePage <= 1} style={{ padding: '5px 10px', fontSize: '0.78rem' }}>
+                  <ChevronLeft size={14} /> Prev
+                </button>
+                <span>Page {safePage} / {totalPages}</span>
+                <button className="btn-secondary" onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={safePage >= totalPages} style={{ padding: '5px 10px', fontSize: '0.78rem' }}>
+                  Next <ChevronRight size={14} />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

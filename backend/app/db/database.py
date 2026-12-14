@@ -9,13 +9,15 @@ from app.config import settings
 def get_db_connection():
     db_path = settings.DB_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL;")
     
     # Table: playlists
     cursor.execute("""
@@ -50,14 +52,23 @@ def init_db():
         runtime_str TEXT,
         status TEXT DEFAULT 'pending',
         available_transcripts TEXT DEFAULT '[]',
+        error_message TEXT DEFAULT '',
+        source TEXT DEFAULT 'playlist',
+        published_at TEXT DEFAULT '',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """)
 
-    try:
-        cursor.execute("ALTER TABLE videos ADD COLUMN available_transcripts TEXT DEFAULT '[]'")
-    except Exception:
-        pass
+    for alter_sql in [
+        "ALTER TABLE videos ADD COLUMN available_transcripts TEXT DEFAULT '[]'",
+        "ALTER TABLE videos ADD COLUMN error_message TEXT DEFAULT ''",
+        "ALTER TABLE videos ADD COLUMN source TEXT DEFAULT 'playlist'",
+        "ALTER TABLE videos ADD COLUMN published_at TEXT DEFAULT ''",
+    ]:
+        try:
+            cursor.execute(alter_sql)
+        except Exception:
+            pass
 
     # Table: playlist_items (maps playlist -> video + YouTube playlist_item_id)
     cursor.execute("""
@@ -129,6 +140,29 @@ def init_db():
                 "INSERT INTO user_profile (key, value) VALUES (?, ?)",
                 (k, json.dumps(v) if isinstance(v, list) else v)
             )
+
+    # Repair legacy rows whose status was wiped to 'pending' despite already having an AI category
+    cursor.execute("""
+        UPDATE videos
+        SET status = 'categorized'
+        WHERE status = 'pending'
+          AND category IS NOT NULL
+          AND category != ''
+          AND category != 'Uncategorized'
+    """)
+
+    # Keep playlist processed_count in sync with actual categorized rows
+    cursor.execute("""
+        UPDATE playlists
+        SET processed_count = (
+            SELECT COUNT(*)
+            FROM playlist_items pi
+            JOIN videos v ON v.id = pi.video_id
+            WHERE pi.playlist_id = playlists.id
+              AND (v.status IN ('categorized', 'watched', 'skipped')
+                   OR (v.category IS NOT NULL AND v.category != '' AND v.category != 'Uncategorized'))
+        )
+    """)
             
     conn.commit()
     conn.close()
@@ -184,10 +218,13 @@ def refresh_youtube_oauth_token() -> Tuple[bool, str, Optional[str]]:
 
     try:
         res = requests.post(token_url, data=payload, timeout=15)
-        data = res.json()
+        try:
+            data = res.json()
+        except ValueError:
+            data = {}
         if res.status_code == 200 and "access_token" in data:
             new_token = data["access_token"]
-            expires_in = data.get("expires_in", 3600)
+            expires_in = int(data.get("expires_in", 3600) or 3600)
             expires_at = time.time() + expires_in - 60
 
             set_setting("youtube_oauth_token", new_token)
@@ -196,7 +233,7 @@ def refresh_youtube_oauth_token() -> Tuple[bool, str, Optional[str]]:
             print(f"[OAuth Token Refresh] Successfully renewed YouTube access token! Expires in {expires_in}s.", flush=True)
             return True, f"Token renewed successfully! (Valid for {round(expires_in / 60)} min)", new_token
         else:
-            error_desc = data.get("error_description") or data.get("error") or res.text
+            error_desc = data.get("error_description") or data.get("error") or res.text or f"HTTP {res.status_code}"
             print(f"[OAuth Token Refresh Error] {res.status_code}: {error_desc}", flush=True)
             return False, f"Google OAuth error: {error_desc}", None
     except Exception as e:
@@ -238,5 +275,16 @@ def load_settings_into_config():
     refresh_token = get_setting("youtube_refresh_token")
     if refresh_token:
         get_valid_youtube_access_token()
+
+def update_video_error(video_id: str, error_msg: str):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        UPDATE videos 
+        SET status = 'failed', error_message = ?
+        WHERE id = ?
+    """, (error_msg, video_id))
+    conn.commit()
+    conn.close()
 
 

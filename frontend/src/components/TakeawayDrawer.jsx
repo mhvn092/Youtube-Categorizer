@@ -1,45 +1,83 @@
-import React, { useState, useEffect } from 'react';
-import { X, FileText, ExternalLink, Sparkles, CheckCircle2, AlertTriangle, Clock, AlignLeft, ChevronDown, ChevronUp, RefreshCw, Zap } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { X, FileText, ExternalLink, Sparkles, CheckCircle2, Clock, AlignLeft, ChevronDown, ChevronUp, RefreshCw, Zap } from 'lucide-react';
+
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000/api';
 
 export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanalyzeWithTranscript }) {
+  const [fullVideo, setFullVideo] = useState(video);
   const [showTranscript, setShowTranscript] = useState(false);
   const [selectedTrackId, setSelectedTrackId] = useState('');
   const [activeTranscriptText, setActiveTranscriptText] = useState('');
   const [isReanalyzing, setIsReanalyzing] = useState(false);
+  const lastVideoIdRef = useRef(null);
+  const selectedTrackIdRef = useRef('');
 
   useEffect(() => {
-    if (video) {
-      const avail = Array.isArray(video.available_transcripts) ? video.available_transcripts : [];
+    setFullVideo(video);
+    if (!video) {
+      lastVideoIdRef.current = null;
+      return;
+    }
+
+    const isSameVideo = lastVideoIdRef.current === video.id;
+    lastVideoIdRef.current = video.id;
+
+    const applyTracks = (vObj) => {
+      const avail = Array.isArray(vObj?.available_transcripts) ? vObj.available_transcripts : [];
       if (avail.length > 0) {
-        setSelectedTrackId(avail[0].id || 'track_0');
-        setActiveTranscriptText(avail[0].text || video.transcript || '');
+        if (!isSameVideo || !avail.some(t => t.id === selectedTrackIdRef.current)) {
+          const nextId = avail[0].id || 'track_0';
+          selectedTrackIdRef.current = nextId;
+          setSelectedTrackId(nextId);
+          setActiveTranscriptText(avail[0].text || vObj.transcript || '');
+        }
       } else {
+        selectedTrackIdRef.current = 'default';
         setSelectedTrackId('default');
-        setActiveTranscriptText(video.transcript || '');
+        setActiveTranscriptText(vObj?.transcript || '');
       }
+    };
+
+    applyTracks(video);
+
+    if (!video.transcript && (!Array.isArray(video.available_transcripts) || video.available_transcripts.length === 0)) {
+      let cancelled = false;
+      fetch(`${API_BASE}/videos/${video.id}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data) {
+            setFullVideo(data);
+            applyTracks(data);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
     }
   }, [video]);
 
-  if (!video) return null;
+  if (!fullVideo) return null;
 
-  const takeaways = Array.isArray(video.takeaways) ? video.takeaways : [];
-  const availableTracks = Array.isArray(video.available_transcripts) ? video.available_transcripts : [];
+  const takeaways = Array.isArray(fullVideo.takeaways) ? fullVideo.takeaways : [];
+  const availableTracks = Array.isArray(fullVideo.available_transcripts) ? fullVideo.available_transcripts : [];
 
   const handleTrackChange = (e) => {
     const trackId = e.target.value;
+    selectedTrackIdRef.current = trackId;
     setSelectedTrackId(trackId);
     const found = availableTracks.find(t => t.id === trackId);
     if (found) {
       setActiveTranscriptText(found.text);
     } else {
-      setActiveTranscriptText(video.transcript || '');
+      setActiveTranscriptText(fullVideo.transcript || '');
     }
   };
 
   const handleReanalyze = async () => {
     if (!onReanalyzeWithTranscript || !activeTranscriptText) return;
     setIsReanalyzing(true);
-    await onReanalyzeWithTranscript(video.id, activeTranscriptText);
+    await onReanalyzeWithTranscript(fullVideo.id, activeTranscriptText);
     setIsReanalyzing(false);
   };
 
@@ -78,14 +116,14 @@ export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanal
 
         {/* Video Banner Card */}
         <div style={{ display: 'flex', gap: '16px', background: 'rgba(0,0,0,0.3)', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)', marginBottom: '24px' }}>
-          <img src={video.thumbnail} alt={video.title} style={{ width: '110px', height: '62px', objectFit: 'cover', borderRadius: '6px' }} />
+          <img src={fullVideo.thumbnail} alt={fullVideo.title} style={{ width: '110px', height: '62px', objectFit: 'cover', borderRadius: '6px' }} />
           <div>
-            <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: '#fff', marginBottom: '4px', lineHeight: '1.3' }}>{video.title}</h3>
-            <span style={{ fontSize: '0.8rem', color: '#818cf8', display: 'block', marginBottom: '6px' }}>{video.channel}</span>
+            <h3 style={{ fontSize: '0.95rem', fontWeight: 600, color: '#fff', marginBottom: '4px', lineHeight: '1.3' }}>{fullVideo.title}</h3>
+            <span style={{ fontSize: '0.8rem', color: '#818cf8', display: 'block', marginBottom: '6px' }}>{fullVideo.channel}</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-              <span><Clock size={12} style={{ display: 'inline', marginRight: '3px' }} />{video.runtime_str}</span>
-              <span className={`badge-priority priority-${video.priority?.toLowerCase()}`}>{video.priority}</span>
-              <span className="badge-category">{video.category}</span>
+              <span><Clock size={12} style={{ display: 'inline', marginRight: '3px' }} />{fullVideo.runtime_str}</span>
+              <span className={`badge-priority priority-${(fullVideo.priority || 'mid').toLowerCase().replace(/\s+/g, '_')}`}>{fullVideo.priority}</span>
+              <span className="badge-category">{fullVideo.category}</span>
             </div>
           </div>
         </div>
@@ -96,7 +134,7 @@ export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanal
             Executive Summary
           </h4>
           <p style={{ fontSize: '0.95rem', color: 'var(--text-main)', background: 'rgba(99, 102, 241, 0.1)', padding: '12px 16px', borderRadius: 'var(--radius-sm)', borderLeft: '3px solid #818cf8' }}>
-            {video.summary}
+            {fullVideo.summary}
           </p>
         </div>
 
@@ -106,14 +144,14 @@ export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanal
             <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#34d399', textTransform: 'uppercase', display: 'block', marginBottom: '4px' }}>
               ✨ What it Gains You
             </span>
-            <p style={{ fontSize: '0.825rem', color: '#e5e7eb' }}>{video.what_it_gains || 'N/A'}</p>
+            <p style={{ fontSize: '0.825rem', color: '#e5e7eb' }}>{fullVideo.what_it_gains || 'N/A'}</p>
           </div>
 
           <div style={{ background: 'rgba(244, 63, 94, 0.1)', padding: '12px', borderRadius: 'var(--radius-sm)', border: '1px solid rgba(244, 63, 94, 0.2)' }}>
             <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#fb7185', textTransform: 'uppercase', display: 'block', marginBottom: '4px' }}>
               ⚠️ Why Skip It
             </span>
-            <p style={{ fontSize: '0.825rem', color: '#e5e7eb' }}>{video.why_skip || 'None'}</p>
+            <p style={{ fontSize: '0.825rem', color: '#e5e7eb' }}>{fullVideo.why_skip || 'None'}</p>
           </div>
         </div>
 
@@ -145,7 +183,7 @@ export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanal
               width: '100%',
               display: 'flex',
               alignItems: 'center',
-              justify: 'space-between',
+              justifyContent: 'space-between',
               background: 'rgba(255, 255, 255, 0.05)',
               border: '1px solid var(--border-color)',
               padding: '12px 16px',
@@ -240,7 +278,7 @@ export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanal
                     width: '100%',
                     display: 'flex',
                     alignItems: 'center',
-                    justify: 'center',
+                    justifyContent: 'center',
                     gap: '8px',
                     padding: '8px 14px',
                     fontSize: '0.8rem',
@@ -266,7 +304,7 @@ export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanal
         {/* Actions */}
         <div style={{ display: 'flex', gap: '12px', justifyContent: 'space-between', paddingTop: '16px', borderTop: '1px solid var(--border-color)' }}>
           <a
-            href={video.url}
+            href={fullVideo.url}
             target="_blank"
             rel="noopener noreferrer"
             className="btn-secondary"
@@ -278,7 +316,7 @@ export default function TakeawayDrawer({ video, onClose, onMarkWatched, onReanal
           <button
             className="btn-primary"
             onClick={() => {
-              onMarkWatched(video.id);
+              onMarkWatched(fullVideo.id);
               onClose();
             }}
           >

@@ -4,9 +4,9 @@ import {
   ExternalLink, ShieldCheck, Trash2, Lock, Sparkles, Zap, ChevronDown, ChevronUp
 } from 'lucide-react';
 
-const API_BASE = 'http://localhost:8000/api';
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000/api';
 
-export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAutoSyncAccount, systemStatus }) {
+export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAutoSyncAccount }) {
   const [apiKey, setApiKey] = useState('');
   const [accessToken, setAccessToken] = useState('');
   const [refreshToken, setRefreshToken] = useState('');
@@ -22,6 +22,10 @@ export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAuto
   const [savingCredentials, setSavingCredentials] = useState(false);
   const [renewing, setRenewing] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [cookieHealth, setCookieHealth] = useState(null);
+  const [cookiesInput, setCookiesInput] = useState('');
+  const [savingCookies, setSavingCookies] = useState(false);
+  const [testingCookies, setTestingCookies] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -32,9 +36,12 @@ export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAuto
       setSuccessMsg('');
       setLoadingCredentials(true);
 
-      fetch(`${API_BASE}/profile/youtube-credentials`)
-        .then((res) => res.json())
-        .then((data) => {
+      Promise.all([
+        fetch(`${API_BASE}/profile/youtube-credentials`).then((res) => res.json()),
+        fetch(`${API_BASE}/profile/cookies-status`).then((res) => (res.ok ? res.json() : null)).catch(() => null),
+      ])
+        .then(([data, cHealth]) => {
+          if (cHealth) setCookieHealth(cHealth);
           if (data) {
             setApiKey(data.api_key || '');
             setAccessToken(data.access_token || '');
@@ -62,6 +69,59 @@ export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAuto
   }, [isOpen]);
 
   if (!isOpen) return null;
+
+  const handleSaveCookies = async () => {
+    if (!cookiesInput.trim()) {
+      setErrorMsg('Paste cookies.txt contents or choose a cookies.txt file first.');
+      return;
+    }
+    setSavingCookies(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const res = await fetch(`${API_BASE}/profile/cookies`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cookies_text: cookiesInput })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to save cookies');
+      setCookieHealth(data.cookies);
+      setCookiesInput('');
+      setSuccessMsg(data.message || 'YouTube cookies updated and reloaded!');
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to save cookies');
+    } finally {
+      setSavingCookies(false);
+    }
+  };
+
+  const handleTestCookies = async () => {
+    setTestingCookies(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const res = await fetch(`${API_BASE}/profile/cookies/test`, { method: 'POST' });
+      const data = await res.json();
+      setCookieHealth(data);
+      if (data.live_ok) {
+        setSuccessMsg(data.detail || 'YouTube cookies are working!');
+      } else {
+        setErrorMsg(data.detail || 'Cookies test failed.');
+      }
+    } catch (err) {
+      setErrorMsg('Failed to test YouTube cookies.');
+    } finally {
+      setTestingCookies(false);
+    }
+  };
+
+  const handleCookieFileSelect = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setCookiesInput(text);
+  };
 
   // Handler: Save credentials ONLY (No Sync)
   const handleSaveOnly = async (e) => {
@@ -152,8 +212,8 @@ export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAuto
   // Handler: Save & Trigger Account Sync
   const handleSaveAndSync = async (e) => {
     if (e) e.preventDefault();
-    if (!apiKey.trim() && !accessToken.trim() && !refreshToken.trim()) {
-      setErrorMsg('Please configure either an API Key, OAuth Refresh Token, or Access Token to sync.');
+    if (!apiKey.trim() && !accessToken.trim() && !refreshToken.trim() && !channelHandle.trim()) {
+      setErrorMsg('Please configure an API Key, OAuth Refresh Token, Access Token, or Channel Handle to sync.');
       return;
     }
 
@@ -165,19 +225,24 @@ export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAuto
       // Save credentials first
       const payload = {
         api_key: apiKey.trim(),
-        access_token: accessToken.trim(),
+        access_token: authMode === 'manual' ? accessToken.trim() : undefined,
         refresh_token: refreshToken.trim(),
         client_id: clientId.trim(),
         client_secret: clientSecret.trim(),
         channel_handle: channelHandle.trim()
       };
 
+      let savedData = null;
       if (onSaveCredentials) {
-        await onSaveCredentials(payload);
+        savedData = await onSaveCredentials(payload);
       }
 
+      const tokenForSync = authMode === 'autorenew'
+        ? (savedData?.access_token || '')
+        : accessToken.trim();
+
       // Trigger auto-sync
-      const res = await onAutoSyncAccount(apiKey.trim(), accessToken.trim(), channelHandle.trim());
+      const res = await onAutoSyncAccount(apiKey.trim(), tokenForSync, channelHandle.trim());
       if (res && res.status === 'success') {
         setSuccessMsg(`Successfully synced ${res.playlists_synced} playlists (${res.videos_synced} videos) and ${res.subscriptions_synced} channel subscriptions!`);
         setTimeout(() => {
@@ -467,6 +532,65 @@ export default function ApiKeyModal({ isOpen, onClose, onSaveCredentials, onAuto
                 onChange={(e) => setChannelHandle(e.target.value)}
                 style={{ width: '100%', background: 'rgba(0,0,0,0.3)', border: '1px solid var(--border-color)', borderRadius: 'var(--radius-sm)', padding: '9px 12px', color: '#fff', outline: 'none', fontSize: '0.875rem' }}
               />
+            </div>
+
+            {/* YouTube Transcript Cookies (cookies.txt) Health & Updater */}
+            <div style={{ marginBottom: '18px', padding: '12px 14px', borderRadius: 'var(--radius-sm)', background: 'rgba(0,0,0,0.22)', border: '1px solid var(--border-color)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase' }}>
+                  YouTube Transcript Cookies (cookies.txt)
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  {cookieHealth && (
+                    <span style={{
+                      fontSize: '0.72rem',
+                      padding: '2px 8px',
+                      borderRadius: '4px',
+                      color: cookieHealth.status === 'valid' ? '#34d399' : '#fbbf24',
+                      background: cookieHealth.status === 'valid' ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
+                      border: `1px solid ${cookieHealth.status === 'valid' ? 'rgba(16, 185, 129, 0.35)' : 'rgba(245, 158, 11, 0.35)'}`
+                    }}>
+                      {cookieHealth.status === 'valid'
+                        ? `✓ Valid (${cookieHealth.youtube_cookie_count} YT cookies)`
+                        : `⚠ ${cookieHealth.status.toUpperCase()}${cookieHealth.auth_error ? ` (${cookieHealth.auth_error})` : ''}`}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleTestCookies}
+                    disabled={testingCookies}
+                    style={{ padding: '4px 10px', fontSize: '0.74rem' }}
+                  >
+                    {testingCookies ? 'Testing...' : 'Test Cookies'}
+                  </button>
+                </div>
+              </div>
+
+              <p style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '8px', lineHeight: 1.45 }}>
+                To prevent Chrome from rotating and expiring <code>__Secure-1PSIDTS</code>: open a <strong>fresh Incognito window</strong>, sign into YouTube, export <code>cookies.txt</code>, then <strong>close Incognito without signing out</strong>.
+              </p>
+
+              <textarea
+                rows={3}
+                placeholder="Paste Netscape cookies.txt content here to update immediately (unrelated non-YouTube domains are filtered out automatically)..."
+                value={cookiesInput}
+                onChange={(e) => setCookiesInput(e.target.value)}
+                style={{ width: '100%', background: 'rgba(0,0,0,0.35)', border: '1px solid var(--border-color)', borderRadius: 'var(--radius-sm)', padding: '8px 10px', color: '#fff', fontSize: '0.76rem', fontFamily: 'monospace', marginBottom: '8px', resize: 'vertical' }}
+              />
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <input type="file" accept=".txt" onChange={handleCookieFileSelect} style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }} />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleSaveCookies}
+                  disabled={savingCookies || !cookiesInput.trim()}
+                  style={{ padding: '5px 12px', fontSize: '0.76rem', color: '#38bdf8', borderColor: 'rgba(56, 189, 248, 0.35)' }}
+                >
+                  {savingCookies ? 'Updating...' : 'Update Cookies'}
+                </button>
+              </div>
             </div>
 
             {/* Status Alerts */}

@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { X, Sparkles, Loader2, Link2, CheckCircle2, AlertCircle } from 'lucide-react';
 
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000/api';
+
 export default function IngestModal({ isOpen, onClose, onIngestSuccess }) {
   const [urlInput, setUrlInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -18,7 +20,7 @@ export default function IngestModal({ isOpen, onClose, onIngestSuccess }) {
     setSuccessMsg('');
 
     try {
-      const res = await fetch('http://localhost:8000/api/videos/ingest', {
+      const res = await fetch(`${API_BASE}/videos/ingest`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url_or_id: urlInput.trim() })
@@ -36,7 +38,7 @@ export default function IngestModal({ isOpen, onClose, onIngestSuccess }) {
       } else {
         setError(data.detail || 'Failed to process video.');
       }
-    } catch (err) {
+    } catch {
       setError('Could not connect to backend server. Make sure FastAPI server is running.');
     } finally {
       setLoading(false);
